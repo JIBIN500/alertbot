@@ -143,7 +143,7 @@ def diagnose_page(page, product):
         print(f"DIAG: Fill failed: {e}")
         return None
 
-    # Search for submit button
+    # Search for submit button (just to log which one is found)
     print(f"\nDIAG: Searching for submit button...")
     btn_selectors = [
         'button:has-text("CHECK")',
@@ -169,7 +169,7 @@ def diagnose_page(page, product):
         print(f"DIAG: NO SUBMIT BUTTON FOUND")
         return None
 
-        # Click submit using JavaScript to bypass visibility restrictions
+    # Click submit using JavaScript to bypass visibility restrictions
     print(f"\nDIAG: Clicking submit button via JavaScript...")
     try:
         clicked = page.evaluate("""
@@ -203,6 +203,7 @@ def diagnose_page(page, product):
     except Exception as e:
         print(f"DIAG: JS click failed: {e}")
         return None
+
     # Parse result
     print(f"\nDIAG: Parsing result after pincode submission...")
     try:
