@@ -50,6 +50,35 @@ def send_telegram(message):
         print(f"DIAG: Telegram failed: {e}")
 
 
+def get_jsonld_product_name(page):
+    """Extract Product.name from JSON-LD structured data."""
+    try:
+        name = page.evaluate("""
+            () => {
+                const scripts = document.querySelectorAll('script[type="application/ld+json"]');
+                for (const s of scripts) {
+                    try {
+                        const data = JSON.parse(s.textContent);
+                        const graph = data['@graph'] || [];
+                        for (const item of graph) {
+                            if (item['@type'] === 'Product') {
+                                return item.name || '';
+                            }
+                        }
+                        if (data['@type'] === 'Product') {
+                            return data.name || '';
+                        }
+                    } catch(e) {}
+                }
+                return '';
+            }
+        """)
+        return name or ""
+    except Exception as e:
+        print(f"DIAG: Could not read JSON-LD: {e}")
+        return ""
+
+
 def diagnose_page(page, product):
     print(f"\n{'='*60}")
     print(f"DIAG: Starting diagnosis for {product['name']}")
@@ -64,15 +93,14 @@ def diagnose_page(page, product):
     except Exception as e:
         print(f"DIAG: Could not get URL: {e}")
 
-    # 2. Check VISIBLE HEADING BEFORE pincode (not <title>)
-    try:
-        visible_name = page.locator("h1").first.inner_text()
-        print(f"DIAG: Visible heading before pincode = '{visible_name}'")
-        if product["keyword"].lower() not in visible_name.lower():
-            print(f"DIAG: PRODUCT ALREADY SWAPPED - '{visible_name}' is not '{product['keyword']}'")
-            return None
-    except Exception as e:
-        print(f"DIAG: Could not read visible heading: {e}")
+    # 2. Check JSON-LD product name BEFORE pincode
+    jsonld_before = get_jsonld_product_name(page)
+    print(f"DIAG: JSON-LD product name before pincode = '{jsonld_before}'")
+    if not jsonld_before:
+        print(f"DIAG: NO JSON-LD PRODUCT NAME FOUND - cannot verify product")
+        return None
+    if product["keyword"].lower() not in jsonld_before.lower():
+        print(f"DIAG: PRODUCT ALREADY SWAPPED - JSON-LD says '{jsonld_before}'")
         return None
 
     # 3. Body preview
@@ -180,19 +208,18 @@ def diagnose_page(page, product):
         print(f"DIAG: JS click failed: {e}")
         return None
 
-    # 8. CHECK VISIBLE HEADING AGAIN AFTER PINCODE SUBMISSION
-    print(f"\nDIAG: Re-checking visible heading after pincode submission...")
-    try:
-        visible_name_after = page.locator("h1").first.inner_text()
-        print(f"DIAG: Visible heading after pincode = '{visible_name_after}'")
-        if product["keyword"].lower() not in visible_name_after.lower():
-            print(f"DIAG: VISIBLE PRODUCT SWAPPED AFTER PINCODE - '{visible_name_after}' is not '{product['keyword']}'")
-            print(f"DIAG: Ignoring delivery result because product was swapped")
-            return None
-        print(f"DIAG: Heading still matches target product, proceeding to parse result")
-    except Exception as e:
-        print(f"DIAG: Could not read visible heading after pincode: {e}")
+    # 8. CHECK JSON-LD PRODUCT NAME AGAIN AFTER PINCODE
+    print(f"\nDIAG: Re-checking JSON-LD product name after pincode submission...")
+    jsonld_after = get_jsonld_product_name(page)
+    print(f"DIAG: JSON-LD product name after pincode = '{jsonld_after}'")
+    if not jsonld_after:
+        print(f"DIAG: NO JSON-LD PRODUCT NAME AFTER PINCODE - ignoring result")
         return None
+    if product["keyword"].lower() not in jsonld_after.lower():
+        print(f"DIAG: PRODUCT SWAPPED AFTER PINCODE - JSON-LD says '{jsonld_after}'")
+        print(f"DIAG: Ignoring delivery result because product was swapped")
+        return None
+    print(f"DIAG: JSON-LD still matches target product, proceeding to parse result")
 
     # 9. Parse delivery result
     print(f"\nDIAG: Parsing delivery result...")
@@ -206,7 +233,7 @@ def diagnose_page(page, product):
             return None
         else:
             print(f"DIAG: RESULT = DELIVERABLE")
-            return f"{product['name']}: OK (deliverable to {PINCODE}, product not swapped)"
+            return f"{product['name']}: OK (deliverable to {PINCODE}, JSON-LD confirms product)"
     except Exception as e:
         print(f"DIAG: Result parsing failed: {e}")
         return None
