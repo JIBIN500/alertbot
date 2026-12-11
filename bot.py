@@ -30,61 +30,19 @@ def send_telegram(message):
     except Exception as e:
         print(f"Telegram failed: {e}")
 
-def check_product(product):
-    try:
-        session = cffi_requests.Session(impersonate="chrome")
-        resp = session.get(product["url"], timeout=25)
-        if resp.status_code != 200:
-            print(f"[{product['name']}] HTTP {resp.status_code}")
-            return None
-        html = resp.text
-        # Find the starting position of CurrentProductDetailJSON=
-        marker = "CurrentProductDetailJSON="
-        idx = html.find(marker)
-        if idx == -1:
-            print(f"[{product['name']}] JSON marker not found")
-            return None
-        start = idx + len(marker)
-        # Extract balanced JSON starting from start
-        depth = 0
-        in_string = False
-        escape = False
-        end = None
-        for i in range(start, len(html)):
-            ch = html[i]
-            if escape:
-                escape = False
-                continue
-            if ch == '\\':
-                escape = True
-                continue
-            if ch == '"':
-                in_string = not in_string
-                continue
-            if in_string:
-                continue
-            if ch == '{':
-                depth += 1
-            elif ch == '}':
-                depth -= 1
-                if depth == 0:
-                    end = i + 1
-                    break
-        if end is None:
-            print(f"[{product['name']}] JSON end not found")
-            return None
-        json_str = html[start:end]
-        data = json.loads(json_str)
-        entry = data.get(product["pid"])
-        if not entry:
-            print(f"[{product['name']}] pid not in JSON")
-            return None
-        cs = int(entry.get("CS", 0))
-        has_cart = "add to cart" in html.lower()
-        return cs, has_cart
-    except Exception as e:
-        print(f"[{product['name']}] Error: {e}")
-        return None
+entry = data.get(product["pid"])
+if not entry:
+    # pid not in JSON, means the target product has been replaced
+    print(f"[{product['name']}] Replaced by another product")
+    return None  # unavailable
+
+name = entry.get("pn", "")
+if "Porsche" not in name and "McLaren" not in name:
+    # name mismatch, also means it's been replaced
+    print(f"[{product['name']}] Name mismatch: {name}")
+    return None
+
+cs = int(entry.get("CS", 0))
 
 def main():
     results = []
