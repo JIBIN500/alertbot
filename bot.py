@@ -55,6 +55,7 @@ def diagnose_page(page, product):
     print(f"DIAG: Starting diagnosis for {product['name']}")
     print(f"{'='*60}")
 
+    # 1. Check URL
     try:
         final_url = page.url
         print(f"DIAG: Final URL = {final_url}")
@@ -63,20 +64,23 @@ def diagnose_page(page, product):
     except Exception as e:
         print(f"DIAG: Could not get URL: {e}")
 
+    # 2. Check title BEFORE pincode
     try:
-        title = page.title()
-        print(f"DIAG: Page title = '{title}'")
-        if BLOCK_TITLES.search(title):
+        title_before = page.title()
+        print(f"DIAG: Title before pincode = '{title_before}'")
+        if BLOCK_TITLES.search(title_before):
             print(f"DIAG: BLOCK DETECTED - title matches Akamai block pattern")
-        if product["keyword"].lower() not in title.lower():
-            print(f"DIAG: PRODUCT REPLACED - keyword '{product['keyword']}' not in title")
+        if product["keyword"].lower() not in title_before.lower():
+            print(f"DIAG: PRODUCT ALREADY REPLACED - keyword '{product['keyword']}' not in title")
+            return None
     except Exception as e:
         print(f"DIAG: Could not get title: {e}")
+        return None
 
+    # 3. Body preview
     try:
         body = page.inner_text("body")
         print(f"DIAG: Body length = {len(body)} chars")
-        print(f"DIAG: Body preview (first 800 chars):\n{body[:800]}")
         body_lower = body.lower()
         for marker in ["access denied", "not available", "out of stock", "sold out", "add to cart", "notify me"]:
             if marker in body_lower:
@@ -84,7 +88,7 @@ def diagnose_page(page, product):
     except Exception as e:
         print(f"DIAG: Could not get body text: {e}")
 
-    # Try clicking the trigger to reveal pincode input
+    # 4. Reveal pincode input
     print(f"\nDIAG: Trying to reveal pincode input...")
     trigger_selectors = [
         'text=Check Delivery Details',
@@ -94,7 +98,7 @@ def diagnose_page(page, product):
         'text=Enter Pincode',
         'text=Select Delivery Location',
     ]
-    clicked = False
+    clicked_trigger = False
     for sel in trigger_selectors:
         try:
             loc = page.locator(sel).first
@@ -102,14 +106,14 @@ def diagnose_page(page, product):
                 print(f"DIAG: Clicking trigger '{sel}'")
                 loc.click()
                 page.wait_for_timeout(2000)
-                clicked = True
+                clicked_trigger = True
                 break
         except Exception:
             pass
-    if not clicked:
+    if not clicked_trigger:
         print("DIAG: No trigger found, proceeding to search input anyway")
 
-    # Search for pincode input
+    # 5. Find pincode input
     print(f"\nDIAG: Searching for pincode input...")
     selectors = [
         'input[placeholder*="incode"]',
@@ -134,7 +138,7 @@ def diagnose_page(page, product):
         print(f"DIAG: NO PINCODE INPUT FOUND AT ALL")
         return None
 
-    # Fill pincode with force=True to bypass visibility check
+    # 6. Fill pincode
     print(f"\nDIAG: Filling pincode '{PINCODE}' (force=True)...")
     try:
         found_input.fill(PINCODE, force=True)
@@ -143,36 +147,10 @@ def diagnose_page(page, product):
         print(f"DIAG: Fill failed: {e}")
         return None
 
-    # Search for submit button (just to log which one is found)
-    print(f"\nDIAG: Searching for submit button...")
-    btn_selectors = [
-        'button:has-text("CHECK")',
-        'button:has-text("Apply")',
-        'button:has-text("APPLY")',
-        'span:has-text("APPLY")',
-        'div:has-text("APPLY")',
-        'button:has-text("Submit")',
-    ]
-    found_btn = None
-    for sel in btn_selectors:
-        try:
-            loc = page.locator(sel).first
-            count = page.locator(sel).count()
-            visible = loc.is_visible() if count > 0 else False
-            print(f"DIAG: Selector '{sel}' -> count={count}, visible={visible}")
-            if found_btn is None and count > 0:
-                found_btn = loc
-        except Exception as e:
-            print(f"DIAG: Selector '{sel}' error: {e}")
-
-    if found_btn is None:
-        print(f"DIAG: NO SUBMIT BUTTON FOUND")
-        return None
-
-    # Click submit using JavaScript to bypass visibility restrictions
+    # 7. Click submit via JavaScript
     print(f"\nDIAG: Clicking submit button via JavaScript...")
     try:
-        clicked = page.evaluate("""
+        js_clicked = page.evaluate("""
             () => {
                 const btn = document.querySelector('#pinSubmit');
                 if (btn) {
@@ -182,10 +160,10 @@ def diagnose_page(page, product):
                 return false;
             }
         """)
-        print(f"DIAG: JS click returned: {clicked}")
-        if not clicked:
+        print(f"DIAG: JS click returned: {js_clicked}")
+        if not js_clicked:
             print(f"DIAG: #pinSubmit not found, trying other buttons...")
-            clicked = page.evaluate("""
+            js_clicked = page.evaluate("""
                 () => {
                     const btns = document.querySelectorAll('button');
                     for (const b of btns) {
@@ -197,15 +175,32 @@ def diagnose_page(page, product):
                     return false;
                 }
             """)
-            print(f"DIAG: Fallback JS click returned: {clicked}")
+            print(f"DIAG: Fallback JS click returned: {js_clicked}")
         page.wait_for_timeout(5000)
         print(f"DIAG: Waited 5s after JS click")
     except Exception as e:
         print(f"DIAG: JS click failed: {e}")
         return None
 
-    # Parse result
-    print(f"\nDIAG: Parsing result after pincode submission...")
+    # 8. CHECK TITLE AGAIN AFTER PINCODE SUBMISSION
+    print(f"\nDIAG: Re-checking title after pincode submission...")
+    try:
+        title_after = page.title()
+        print(f"DIAG: Title after pincode = '{title_after}'")
+        if BLOCK_TITLES.search(title_after):
+            print(f"DIAG: BLOCK DETECTED after pincode - ignoring result")
+            return None
+        if product["keyword"].lower() not in title_after.lower():
+            print(f"DIAG: PAGE REPLACED AFTER PINCODE - keyword '{product['keyword']}' not in title")
+            print(f"DIAG: Ignoring delivery result because product was swapped")
+            return None
+        print(f"DIAG: Title still matches target product, proceeding to parse result")
+    except Exception as e:
+        print(f"DIAG: Could not get title after pincode: {e}")
+        return None
+
+    # 9. Parse delivery result
+    print(f"\nDIAG: Parsing delivery result...")
     try:
         result_text = page.inner_text("body").lower()
         print(f"DIAG: Result body length = {len(result_text)} chars")
@@ -215,8 +210,8 @@ def diagnose_page(page, product):
             print(f"DIAG: RESULT = NOT DELIVERABLE")
             return None
         else:
-            print(f"DIAG: RESULT = DELIVERABLE (no failure markers found)")
-            return f"{product['name']}: OK (deliverable to {PINCODE})"
+            print(f"DIAG: RESULT = DELIVERABLE")
+            return f"{product['name']}: OK (deliverable to {PINCODE}, product not swapped)"
     except Exception as e:
         print(f"DIAG: Result parsing failed: {e}")
         return None
