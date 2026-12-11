@@ -41,7 +41,7 @@ def check_product(product):
         page = browser.new_page()
         try:
             # Enable stealth mode
-            stealth_sync(page)
+            Stealth().use_sync(page)
             
             page.goto(product["url"], wait_until="domcontentloaded", timeout=30000)
             page.wait_for_timeout(4000)  # Wait for JS to finish executing
