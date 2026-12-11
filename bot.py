@@ -1,0 +1,74 @@
+import os
+import re
+import json
+import requests
+from curl_cffi import requests as cffi_requests
+
+TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
+CHAT_ID = os.environ.get("CHAT_ID")
+
+PRODUCTS = [
+    {
+        "name": "Porsche 911 GT3 RS",
+        "pid": "25045656",
+        "url": "https://www.firstcry.com/hot-wheels/hot-wheels-porsche-911-gt3-rs-die-cast-model-cyan/25045656/product-detail"
+    },
+    {
+        "name": "McLaren F1",
+        "pid": "25045642",
+        "url": "https://www.firstcry.com/hot-wheels/hot-wheels-mclaren-f1hw-fan-driven-series-die-cast-mode-royal-blue/25045642/product-detail"
+    }
+]
+
+def send_telegram(message):
+    if not TELEGRAM_TOKEN or not CHAT_ID:
+        print("Missing Telegram credentials")
+        return
+    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+    try:
+        requests.post(url, data={"chat_id": CHAT_ID, "text": message}, timeout=10)
+    except Exception as e:
+        print(f"Telegram failed: {e}")
+
+def check_product(product):
+    try:
+        session = cffi_requests.Session(impersonate="chrome")
+        resp = session.get(product["url"], timeout=25)
+        if resp.status_code != 200:
+            print(f"[{product['name']}] HTTP {resp.status_code}")
+            return None
+        html = resp.text
+        m = re.search(r"CurrentProductDetailJSON=(\{.*?\});", html, re.DOTALL)
+        if not m:
+            print(f"[{product['name']}] JSON not found")
+            return None
+        data = json.loads(m.group(1))
+        entry = data.get(product["pid"])
+        if not entry:
+            print(f"[{product['name']}] pid not in JSON")
+            return None
+        cs = int(entry.get("CS", 0))
+        has_cart = "add to cart" in html.lower()
+        return cs, has_cart
+    except Exception as e:
+        print(f"[{product['name']}] Error: {e}")
+        return None
+
+def main():
+    results = []
+    for product in PRODUCTS:
+        result = check_product(product)
+        if result is None:
+            continue
+        cs, has_cart = result
+        status = "CART=YES" if has_cart else "CART=NO"
+        results.append(f"{product['name']}: CS={cs}, {status}")
+    if results:
+        message = "FirstCry Stock Check:\n" + "\n".join(results)
+        send_telegram(message)
+        print("Sent:", message)
+    else:
+        print("No results")
+
+if __name__ == "__main__":
+    main()
