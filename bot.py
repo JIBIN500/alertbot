@@ -1,8 +1,9 @@
 import os
+import re
+import json
 import requests
 from playwright.sync_api import sync_playwright
 
-# playwright-stealth v2.0.3+ compatibility shim
 try:
     from playwright_stealth import Stealth
     _apply_stealth = lambda page: Stealth().use_sync(page)
@@ -30,21 +31,156 @@ PRODUCTS = [
 
 PINCODE = "680551"
 
+# Akamai soft-block title patterns
+BLOCK_TITLES = re.compile(
+    r"access denied|page unavailable|just a moment|attention required|"
+    r"challenge|blocked|verify you are human",
+    re.IGNORECASE
+)
+
 
 def send_telegram(message):
     if not TELEGRAM_TOKEN or not CHAT_ID:
-        print("Missing Telegram credentials")
+        print("DIAG: Missing Telegram credentials")
         return
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     try:
-        requests.post(url, data={"chat_id": CHAT_ID, "text": message}, timeout=10)
+        r = requests.post(url, data={"chat_id": CHAT_ID, "text": message}, timeout=10)
+        print(f"DIAG: Telegram response status={r.status_code} body={r.text[:200]}")
     except Exception as e:
-        print(f"Telegram failed: {e}")
+        print(f"DIAG: Telegram failed: {e}")
+
+
+def diagnose_page(page, product):
+    """Print detailed diagnostics about the loaded page."""
+    print(f"\n{'='*60}")
+    print(f"DIAG: Starting diagnosis for {product['name']}")
+    print(f"{'='*60}")
+
+    # 1. Final URL after redirects
+    try:
+        final_url = page.url
+        print(f"DIAG: Final URL = {final_url}")
+        if final_url != product["url"]:
+            print(f"DIAG: WARNING - URL changed! Original was {product['url']}")
+    except Exception as e:
+        print(f"DIAG: Could not get URL: {e}")
+
+    # 2. Page title
+    try:
+        title = page.title()
+        print(f"DIAG: Page title = '{title}'")
+        if BLOCK_TITLES.search(title):
+            print(f"DIAG: BLOCK DETECTED - title matches Akamai block pattern")
+        if product["keyword"].lower() not in title.lower():
+            print(f"DIAG: PRODUCT REPLACED - keyword '{product['keyword']}' not in title")
+    except Exception as e:
+        print(f"DIAG: Could not get title: {e}")
+
+    # 3. Body text preview (first 1000 chars)
+    try:
+        body = page.inner_text("body")
+        print(f"DIAG: Body length = {len(body)} chars")
+        print(f"DIAG: Body preview (first 1000 chars):\n{body[:1000]}")
+        body_lower = body.lower()
+        for marker in ["access denied", "not available", "out of stock", "sold out", "add to cart", "notify me"]:
+            if marker in body_lower:
+                print(f"DIAG: Body contains marker: '{marker}'")
+    except Exception as e:
+        print(f"DIAG: Could not get body text: {e}")
+
+    # 4. Look for pincode input
+    print(f"\nDIAG: Searching for pincode input...")
+    selectors = [
+        'input[placeholder*="incode"]',
+        'input[placeholder*="PIN"]',
+        'input[name*="pincode"]',
+        'input[id*="pincode"]',
+        'input[placeholder*="delivery"]',
+    ]
+    found_input = None
+    for sel in selectors:
+        try:
+            loc = page.locator(sel).first
+            count = page.locator(sel).count()
+            visible = loc.is_visible() if count > 0 else False
+            print(f"DIAG: Selector '{sel}' -> count={count}, visible={visible}")
+            if visible and found_input is None:
+                found_input = loc
+        except Exception as e:
+            print(f"DIAG: Selector '{sel}' error: {e}")
+
+    if found_input is None:
+        print(f"DIAG: NO VISIBLE PINCODE INPUT FOUND")
+        return None
+
+    # 5. Try to fill and submit pincode
+    print(f"\nDIAG: Found pincode input, attempting to fill '{PINCODE}'...")
+    try:
+        found_input.fill(PINCODE)
+        print(f"DIAG: Filled pincode successfully")
+    except Exception as e:
+        print(f"DIAG: Fill failed: {e}")
+        return None
+
+    # 6. Look for submit button
+    print(f"\nDIAG: Searching for submit button...")
+    btn_selectors = [
+        'button:has-text("CHECK")',
+        'button:has-text("Apply")',
+        'button:has-text("APPLY")',
+        'span:has-text("APPLY")',
+        'div:has-text("APPLY")',
+        'button:has-text("Submit")',
+    ]
+    found_btn = None
+    for sel in btn_selectors:
+        try:
+            loc = page.locator(sel).first
+            count = page.locator(sel).count()
+            visible = loc.is_visible() if count > 0 else False
+            print(f"DIAG: Selector '{sel}' -> count={count}, visible={visible}")
+            if visible and found_btn is None:
+                found_btn = loc
+        except Exception as e:
+            print(f"DIAG: Selector '{sel}' error: {e}")
+
+    if found_btn is None:
+        print(f"DIAG: NO VISIBLE SUBMIT BUTTON FOUND")
+        return None
+
+    # 7. Click and wait for result
+    print(f"\nDIAG: Clicking submit button...")
+    try:
+        found_btn.click()
+        page.wait_for_timeout(5000)
+        print(f"DIAG: Clicked and waited 5s")
+    except Exception as e:
+        print(f"DIAG: Click failed: {e}")
+        return None
+
+    # 8. Parse result
+    print(f"\nDIAG: Parsing result after pincode submission...")
+    try:
+        result_text = page.inner_text("body").lower()
+        print(f"DIAG: Result body length = {len(result_text)} chars")
+        print(f"DIAG: Result body preview (first 1500 chars):\n{result_text[:1500]}")
+
+        # Check for failure markers
+        if any(m in result_text for m in ["not available", "out of stock", "not deliverable", "sold out", "currently unavailable"]):
+            print(f"DIAG: RESULT = NOT DELIVERABLE")
+            return None
+        else:
+            print(f"DIAG: RESULT = DELIVERABLE (no failure markers found)")
+            return f"{product['name']}: OK (deliverable to {PINCODE})"
+    except Exception as e:
+        print(f"DIAG: Result parsing failed: {e}")
+        return None
 
 
 def check_product(product):
     with sync_playwright() as p:
-        # Use headed real Chrome (requires xvfb on CI)
+        print(f"\nDIAG: Launching browser for {product['name']}...")
         browser = p.chromium.launch(
             headless=False,
             channel="chrome",
@@ -52,78 +188,40 @@ def check_product(product):
         )
         page = browser.new_page()
         try:
-            # Apply stealth patches
             _apply_stealth(page)
-
+            print(f"DIAG: Navigating to {product['url']}...")
             page.goto(product["url"], wait_until="domcontentloaded", timeout=30000)
+            print(f"DIAG: Navigation completed, waiting 4s for JS...")
             page.wait_for_timeout(4000)
 
-            # --- Plan B: Check if the product has been swapped ---
-            title = page.title()
-            print(f"[{product['name']}] Title: {title}")
-
-            if product["keyword"].lower() not in title.lower():
-                print(f"[{product['name']}] Replaced by another product")
-                browser.close()
-                return None
-
-            # --- Plan C: Check delivery for pincode 680551 ---
-            delivery_ok = False
-            try:
-                pin_input = page.locator(
-                    'input[placeholder*="incode"], input[placeholder*="PIN"], input[name*="pincode"], input[id*="pincode"]'
-                ).first
-
-                if pin_input.is_visible(timeout=5000):
-                    pin_input.fill(PINCODE)
-
-                    submit_btn = page.locator(
-                        'button:has-text("CHECK"), button:has-text("Apply"), span:has-text("APPLY"), div:has-text("APPLY")'
-                    ).first
-
-                    if submit_btn.is_visible(timeout=3000):
-                        submit_btn.click()
-                        page.wait_for_timeout(4000)
-
-                        body_text = page.inner_text("body").lower()
-                        if "not available" in body_text or "out of stock" in body_text or "not deliverable" in body_text:
-                            print(f"[{product['name']}] Not deliverable to {PINCODE}")
-                        else:
-                            delivery_ok = True
-                            print(f"[{product['name']}] Deliverable to {PINCODE}")
-                    else:
-                        print(f"[{product['name']}] Submit button not found")
-                else:
-                    print(f"[{product['name']}] Pincode input not found")
-            except Exception as e:
-                print(f"[{product['name']}] Pincode check error: {e}")
-
+            result = diagnose_page(page, product)
             browser.close()
-
-            if delivery_ok:
-                return f"{product['name']}: OK (deliverable to {PINCODE})"
-            else:
-                return None
+            return result
 
         except Exception as e:
-            print(f"[{product['name']}] Error: {e}")
+            print(f"DIAG: FATAL ERROR for {product['name']}: {e}")
+            import traceback
+            traceback.print_exc()
             browser.close()
             return None
 
 
 def main():
+    print("DIAG: Bot starting")
     results = []
     for product in PRODUCTS:
         result = check_product(product)
         if result is not None:
             results.append(result)
+        else:
+            print(f"DIAG: {product['name']} returned None, skipping")
 
     if results:
         message = "FirstCry Stock Check:\n" + "\n".join(results)
         send_telegram(message)
-        print("Sent:", message)
+        print("DIAG: Sent:", message)
     else:
-        print("No results")
+        print("DIAG: No results to send")
 
 
 if __name__ == "__main__":
