@@ -2,7 +2,6 @@ import os
 import sys
 import json
 import time
-import urllib.parse
 
 import requests
 from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
@@ -36,6 +35,10 @@ PINCODE = "680551"
 TITLE_SELECTOR = "span.J14SB_42.cl_21"
 STATE_FILE = "state.json"
 
+SETTLE_SECONDS = 15
+POLL_ROUNDS = 20
+POLL_INTERVAL = 3
+
 
 def diag(msg):
     print(f"DIAG: {msg}", flush=True)
@@ -64,6 +67,33 @@ def send_telegram(message):
         diag(f"Telegram response status={r.status_code} body={r.text[:200]}")
     except Exception as e:
         diag(f"Telegram failed: {e}")
+
+
+def get_visible_product_name(page):
+    try:
+        el = page.locator(TITLE_SELECTOR).first
+        if el.is_visible(timeout=2000):
+            return el.inner_text().strip()
+        return ""
+    except Exception as e:
+        diag(f"Could not read visible product name: {e}")
+        return ""
+
+
+def poll_stable(page, keyword, label):
+    for i in range(1, POLL_ROUNDS + 1):
+        name = get_visible_product_name(page)
+        diag(f"[{label}] poll {i}/{POLL_ROUNDS}: name={name!r}")
+        if not name:
+            diag(f"[{label}] title missing/not visible -> ABORT")
+            return False
+        if keyword.lower() not in name.lower():
+            diag(f"[{label}] name lacks {keyword!r} (page swapped) -> ABORT")
+            return False
+        if i < POLL_ROUNDS:
+            time.sleep(POLL_INTERVAL)
+    diag(f"[{label}] all {POLL_ROUNDS} polls stable and correct")
+    return True
 
 
 def do_pincode(page):
@@ -152,11 +182,8 @@ def do_pincode(page):
 
 
 def check_product(browser, product):
-    """True = correct product id seen in prodcompare and no 'not deliverable',
-       False = correct product but 'not deliverable',
-       None = swapped / unreliable (no alert)."""
-    keyword, url, target_pid = product["keyword"], product["url"], product["pid"]
-    diag(f"===== Checking {product['name']} (pid {target_pid}) =====")
+    keyword, url = product["keyword"], product["url"]
+    diag(f"===== Checking {product['name']} (pid {product['pid']}) =====")
 
     context = browser.new_context(
         viewport={"width": 1366, "height": 900},
@@ -166,23 +193,6 @@ def check_product(browser, product):
     page = context.new_page()
     _apply_stealth(page)
 
-    # Capture prodcompare productid BEFORE navigation
-    captured_pids = []
-
-    def on_request(request):
-        try:
-            if "prodcompare" in request.url:
-                parsed = urllib.parse.urlparse(request.url)
-                params = urllib.parse.parse_qs(parsed.query)
-                pid = params.get("productid", [""])[0]
-                if pid:
-                    captured_pids.append(pid)
-                    diag(f"Network prodcompare productid = {pid}")
-        except Exception as e:
-            diag(f"request handler error: {e}")
-
-    page.on("request", on_request)
-
     try:
         try:
             page.goto(url, wait_until="domcontentloaded", timeout=60000)
@@ -191,40 +201,25 @@ def check_product(browser, product):
             diag(f"page failed to load: {e}")
             return None
 
-        # Wait for prodcompare to fire (usually within a few seconds)
-        waited = 0
-        while waited < 15 and not captured_pids:
-            page.wait_for_timeout(1000)
-            waited += 1
-        diag(f"prodcompare capture window ended; captured={captured_pids}")
+        diag(f"settling {SETTLE_SECONDS}s")
+        time.sleep(SETTLE_SECONDS)
 
-        if not captured_pids:
-            diag("No prodcompare request captured -> unreliable")
-            return None
-
-        if target_pid not in captured_pids:
-            diag(f"SWAP DETECTED: prodcompare requested {captured_pids}, expected {target_pid}")
-            return None
-
-        diag(f"prodcompare requested correct pid {target_pid} -> proceed")
-
-        # Optional visual confirmation (one quick check, not 60s polling)
         try:
-            name = page.locator(TITLE_SELECTOR).first.inner_text().strip()
-            diag(f"visible title = {name!r}")
-            if keyword.lower() not in name.lower():
-                diag(f"visible title lacks {keyword!r} -> abort")
-                return None
-        except Exception as e:
-            diag(f"could not read title: {e}")
+            page.wait_for_selector(TITLE_SELECTOR, timeout=20000)
+        except PWTimeout:
+            diag("title element not found -> None")
             return None
 
-        # Pincode check
+        if not poll_stable(page, keyword, "pre-pincode"):
+            return None
+
         if not do_pincode(page):
             diag("pincode step failed -> None")
             return None
 
-        # Body text check for not deliverable
+        if not poll_stable(page, keyword, "post-pincode"):
+            return None
+
         try:
             body = page.inner_text("body", timeout=10000).lower()
         except Exception as e:
@@ -232,12 +227,11 @@ def check_product(browser, product):
             return None
 
         if "not deliverable" in body:
-            diag("'not deliverable' found -> False")
+            diag("'not deliverable' found -> not deliverable")
             return False
 
-        diag("correct pid, correct visible title, no 'not deliverable' -> IN STOCK")
+        diag("stable in both phases, no 'not deliverable' -> IN STOCK")
         return True
-
     except Exception as e:
         diag(f"unexpected error: {e}")
         return None
@@ -265,14 +259,14 @@ def main():
                 diag(f"RESULT {product['name']}: {result}")
 
                 if result is None:
-                    diag("unreliable/swapped -> state unchanged, no alert")
+                    diag("unreliable -> state unchanged, no alert")
                 elif result is True:
                     if state.get(pid) == "in_stock":
                         diag("already alerted for this stock period -> no alert")
                     else:
                         send_telegram(
                             f"IN STOCK: {product['name']}\n"
-                            f"(prodcompare confirmed pid {pid})\n{product['url']}"
+                            f"(title stayed correct for 2 x 60s)\n{product['url']}"
                         )
                         state[pid] = "in_stock"
                 else:
