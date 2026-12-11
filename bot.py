@@ -39,12 +39,28 @@ def check_product(product):
         if resp.status_code != 200:
             print(f"[{product['name']}] HTTP {resp.status_code}")
             return None
+
         html = resp.text
+
+        # --- Check page title for replacement ---
+        title_match = re.search(r'<title>(.*?)</title>', html, re.IGNORECASE | re.DOTALL)
+        if title_match:
+            page_title = title_match.group(1).strip()
+            print(f"[{product['name']}] Page title: {page_title}")
+            if product["keyword"].lower() not in page_title.lower():
+                print(f"[{product['name']}] Title mismatch, page replaced")
+                return None
+        else:
+            print(f"[{product['name']}] Title tag not found")
+            return None
+
+        # --- Extract CurrentProductDetailJSON ---
         marker = "CurrentProductDetailJSON="
         idx = html.find(marker)
         if idx == -1:
             print(f"[{product['name']}] JSON marker not found")
             return None
+
         start = idx + len(marker)
         depth = 0
         in_string = False
@@ -70,22 +86,28 @@ def check_product(product):
                 if depth == 0:
                     end = i + 1
                     break
+
         if end is None:
             print(f"[{product['name']}] JSON end not found")
             return None
+
         json_str = html[start:end]
         data = json.loads(json_str)
+
         entry = data.get(product["pid"])
         if not entry:
             print(f"[{product['name']}] pid not in JSON (replaced by another product)")
             return None
+
         name = entry.get("pn", "")
         if product["keyword"].lower() not in name.lower():
-            print(f"[{product['name']}] Name mismatch: {name}")
+            print(f"[{product['name']}] Name mismatch in JSON: {name}")
             return None
+
         cs = int(entry.get("CS", 0))
         has_cart = "add to cart" in html.lower()
         return cs, has_cart
+
     except Exception as e:
         print(f"[{product['name']}] Error: {e}")
         return None
@@ -99,6 +121,7 @@ def main():
         cs, has_cart = result
         status = "CART=YES" if has_cart else "CART=NO"
         results.append(f"{product['name']}: CS={cs}, {status}")
+
     if results:
         message = "FirstCry Stock Check:\n" + "\n".join(results)
         send_telegram(message)
