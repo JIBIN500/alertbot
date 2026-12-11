@@ -31,7 +31,6 @@ PRODUCTS = [
 
 PINCODE = "680551"
 
-# Akamai soft-block title patterns
 BLOCK_TITLES = re.compile(
     r"access denied|page unavailable|just a moment|attention required|"
     r"challenge|blocked|verify you are human",
@@ -52,12 +51,10 @@ def send_telegram(message):
 
 
 def diagnose_page(page, product):
-    """Print detailed diagnostics about the loaded page."""
     print(f"\n{'='*60}")
     print(f"DIAG: Starting diagnosis for {product['name']}")
     print(f"{'='*60}")
 
-    # 1. Final URL after redirects
     try:
         final_url = page.url
         print(f"DIAG: Final URL = {final_url}")
@@ -66,7 +63,6 @@ def diagnose_page(page, product):
     except Exception as e:
         print(f"DIAG: Could not get URL: {e}")
 
-    # 2. Page title
     try:
         title = page.title()
         print(f"DIAG: Page title = '{title}'")
@@ -77,11 +73,10 @@ def diagnose_page(page, product):
     except Exception as e:
         print(f"DIAG: Could not get title: {e}")
 
-    # 3. Body text preview (first 1000 chars)
     try:
         body = page.inner_text("body")
         print(f"DIAG: Body length = {len(body)} chars")
-        print(f"DIAG: Body preview (first 1000 chars):\n{body[:1000]}")
+        print(f"DIAG: Body preview (first 800 chars):\n{body[:800]}")
         body_lower = body.lower()
         for marker in ["access denied", "not available", "out of stock", "sold out", "add to cart", "notify me"]:
             if marker in body_lower:
@@ -89,7 +84,32 @@ def diagnose_page(page, product):
     except Exception as e:
         print(f"DIAG: Could not get body text: {e}")
 
-    # 4. Look for pincode input
+    # Try clicking the trigger to reveal pincode input
+    print(f"\nDIAG: Trying to reveal pincode input...")
+    trigger_selectors = [
+        'text=Check Delivery Details',
+        'text=CHECK DELIVERY DETAILS',
+        'div:has-text("Check Delivery")',
+        'span:has-text("Check Delivery")',
+        'text=Enter Pincode',
+        'text=Select Delivery Location',
+    ]
+    clicked = False
+    for sel in trigger_selectors:
+        try:
+            loc = page.locator(sel).first
+            if loc.is_visible(timeout=2000):
+                print(f"DIAG: Clicking trigger '{sel}'")
+                loc.click()
+                page.wait_for_timeout(2000)
+                clicked = True
+                break
+        except Exception:
+            pass
+    if not clicked:
+        print("DIAG: No trigger found, proceeding to search input anyway")
+
+    # Search for pincode input
     print(f"\nDIAG: Searching for pincode input...")
     selectors = [
         'input[placeholder*="incode"]',
@@ -105,25 +125,25 @@ def diagnose_page(page, product):
             count = page.locator(sel).count()
             visible = loc.is_visible() if count > 0 else False
             print(f"DIAG: Selector '{sel}' -> count={count}, visible={visible}")
-            if visible and found_input is None:
+            if found_input is None and count > 0:
                 found_input = loc
         except Exception as e:
             print(f"DIAG: Selector '{sel}' error: {e}")
 
     if found_input is None:
-        print(f"DIAG: NO VISIBLE PINCODE INPUT FOUND")
+        print(f"DIAG: NO PINCODE INPUT FOUND AT ALL")
         return None
 
-    # 5. Try to fill and submit pincode
-    print(f"\nDIAG: Found pincode input, attempting to fill '{PINCODE}'...")
+    # Fill pincode with force=True to bypass visibility check
+    print(f"\nDIAG: Filling pincode '{PINCODE}' (force=True)...")
     try:
-        found_input.fill(PINCODE)
-        print(f"DIAG: Filled pincode successfully")
+        found_input.fill(PINCODE, force=True)
+        print(f"DIAG: Fill succeeded")
     except Exception as e:
         print(f"DIAG: Fill failed: {e}")
         return None
 
-    # 6. Look for submit button
+    # Search for submit button
     print(f"\nDIAG: Searching for submit button...")
     btn_selectors = [
         'button:has-text("CHECK")',
@@ -140,33 +160,32 @@ def diagnose_page(page, product):
             count = page.locator(sel).count()
             visible = loc.is_visible() if count > 0 else False
             print(f"DIAG: Selector '{sel}' -> count={count}, visible={visible}")
-            if visible and found_btn is None:
+            if found_btn is None and count > 0:
                 found_btn = loc
         except Exception as e:
             print(f"DIAG: Selector '{sel}' error: {e}")
 
     if found_btn is None:
-        print(f"DIAG: NO VISIBLE SUBMIT BUTTON FOUND")
+        print(f"DIAG: NO SUBMIT BUTTON FOUND")
         return None
 
-    # 7. Click and wait for result
-    print(f"\nDIAG: Clicking submit button...")
+    # Click submit
+    print(f"\nDIAG: Clicking submit button (force=True)...")
     try:
-        found_btn.click()
+        found_btn.click(force=True)
         page.wait_for_timeout(5000)
         print(f"DIAG: Clicked and waited 5s")
     except Exception as e:
         print(f"DIAG: Click failed: {e}")
         return None
 
-    # 8. Parse result
+    # Parse result
     print(f"\nDIAG: Parsing result after pincode submission...")
     try:
         result_text = page.inner_text("body").lower()
         print(f"DIAG: Result body length = {len(result_text)} chars")
-        print(f"DIAG: Result body preview (first 1500 chars):\n{result_text[:1500]}")
+        print(f"DIAG: Result body preview (first 1200 chars):\n{result_text[:1200]}")
 
-        # Check for failure markers
         if any(m in result_text for m in ["not available", "out of stock", "not deliverable", "sold out", "currently unavailable"]):
             print(f"DIAG: RESULT = NOT DELIVERABLE")
             return None
