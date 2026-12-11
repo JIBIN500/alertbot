@@ -50,32 +50,16 @@ def send_telegram(message):
         print(f"DIAG: Telegram failed: {e}")
 
 
-def get_jsonld_product_name(page):
-    """Extract Product.name from JSON-LD structured data."""
+def get_visible_product_name(page):
+    """Extract the visible product title that FirstCry swaps."""
     try:
-        name = page.evaluate("""
-            () => {
-                const scripts = document.querySelectorAll('script[type="application/ld+json"]');
-                for (const s of scripts) {
-                    try {
-                        const data = JSON.parse(s.textContent);
-                        const graph = data['@graph'] || [];
-                        for (const item of graph) {
-                            if (item['@type'] === 'Product') {
-                                return item.name || '';
-                            }
-                        }
-                        if (data['@type'] === 'Product') {
-                            return data.name || '';
-                        }
-                    } catch(e) {}
-                }
-                return '';
-            }
-        """)
-        return name or ""
+        el = page.locator("span.J14SB_42.cl_21").first
+        if el.is_visible(timeout=2000):
+            text = el.inner_text().strip()
+            return text
+        return ""
     except Exception as e:
-        print(f"DIAG: Could not read JSON-LD: {e}")
+        print(f"DIAG: Could not read visible product name: {e}")
         return ""
 
 
@@ -93,14 +77,20 @@ def diagnose_page(page, product):
     except Exception as e:
         print(f"DIAG: Could not get URL: {e}")
 
-    # 2. Check JSON-LD product name BEFORE pincode
-    jsonld_before = get_jsonld_product_name(page)
-    print(f"DIAG: JSON-LD product name before pincode = '{jsonld_before}'")
-    if not jsonld_before:
-        print(f"DIAG: NO JSON-LD PRODUCT NAME FOUND - cannot verify product")
+    # 2. Wait for JS swap to settle, then read visible product name BEFORE pincode
+    page.wait_for_timeout(6000)
+    visible_before = ""
+    for _ in range(5):
+        visible_before = get_visible_product_name(page)
+        if visible_before:
+            break
+        page.wait_for_timeout(2000)
+    print(f"DIAG: Visible product name before pincode = '{visible_before}'")
+    if not visible_before:
+        print(f"DIAG: NO VISIBLE PRODUCT NAME FOUND - cannot verify product")
         return None
-    if product["keyword"].lower() not in jsonld_before.lower():
-        print(f"DIAG: PRODUCT ALREADY SWAPPED - JSON-LD says '{jsonld_before}'")
+    if product["keyword"].lower() not in visible_before.lower():
+        print(f"DIAG: PRODUCT ALREADY SWAPPED - visible name says '{visible_before}'")
         return None
 
     # 3. Body preview
@@ -202,24 +192,29 @@ def diagnose_page(page, product):
                 }
             """)
             print(f"DIAG: Fallback JS click returned: {js_clicked}")
-        page.wait_for_timeout(5000)
-        print(f"DIAG: Waited 5s after JS click")
+        page.wait_for_timeout(6000)
+        print(f"DIAG: Waited 6s after JS click")
     except Exception as e:
         print(f"DIAG: JS click failed: {e}")
         return None
 
-    # 8. CHECK JSON-LD PRODUCT NAME AGAIN AFTER PINCODE
-    print(f"\nDIAG: Re-checking JSON-LD product name after pincode submission...")
-    jsonld_after = get_jsonld_product_name(page)
-    print(f"DIAG: JSON-LD product name after pincode = '{jsonld_after}'")
-    if not jsonld_after:
-        print(f"DIAG: NO JSON-LD PRODUCT NAME AFTER PINCODE - ignoring result")
+    # 8. RE-CHECK VISIBLE PRODUCT NAME AFTER PINCODE
+    print(f"\nDIAG: Re-checking visible product name after pincode submission...")
+    visible_after = ""
+    for _ in range(5):
+        visible_after = get_visible_product_name(page)
+        if visible_after:
+            break
+        page.wait_for_timeout(2000)
+    print(f"DIAG: Visible product name after pincode = '{visible_after}'")
+    if not visible_after:
+        print(f"DIAG: NO VISIBLE PRODUCT NAME AFTER PINCODE - ignoring result")
         return None
-    if product["keyword"].lower() not in jsonld_after.lower():
-        print(f"DIAG: PRODUCT SWAPPED AFTER PINCODE - JSON-LD says '{jsonld_after}'")
+    if product["keyword"].lower() not in visible_after.lower():
+        print(f"DIAG: PRODUCT SWAPPED AFTER PINCODE - visible name says '{visible_after}'")
         print(f"DIAG: Ignoring delivery result because product was swapped")
         return None
-    print(f"DIAG: JSON-LD still matches target product, proceeding to parse result")
+    print(f"DIAG: Visible name still matches target product, proceeding to parse result")
 
     # 9. Parse delivery result
     print(f"\nDIAG: Parsing delivery result...")
@@ -233,7 +228,7 @@ def diagnose_page(page, product):
             return None
         else:
             print(f"DIAG: RESULT = DELIVERABLE")
-            return f"{product['name']}: OK (deliverable to {PINCODE}, JSON-LD confirms product)"
+            return f"{product['name']}: OK (deliverable to {PINCODE}, visible name confirms product)"
     except Exception as e:
         print(f"DIAG: Result parsing failed: {e}")
         return None
@@ -252,7 +247,7 @@ def check_product(product):
             _apply_stealth(page)
             print(f"DIAG: Navigating to {product['url']}...")
             page.goto(product["url"], wait_until="domcontentloaded", timeout=30000)
-            print(f"DIAG: Navigation completed, waiting 4s for JS...")
+            print(f"DIAG: Navigation completed, waiting for JS...")
             page.wait_for_timeout(4000)
 
             result = diagnose_page(page, product)
