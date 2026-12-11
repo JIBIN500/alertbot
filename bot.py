@@ -169,16 +169,40 @@ def diagnose_page(page, product):
         print(f"DIAG: NO SUBMIT BUTTON FOUND")
         return None
 
-    # Click submit
-    print(f"\nDIAG: Clicking submit button (force=True)...")
+        # Click submit using JavaScript to bypass visibility restrictions
+    print(f"\nDIAG: Clicking submit button via JavaScript...")
     try:
-        found_btn.click(force=True)
+        clicked = page.evaluate("""
+            () => {
+                const btn = document.querySelector('#pinSubmit');
+                if (btn) {
+                    btn.click();
+                    return true;
+                }
+                return false;
+            }
+        """)
+        print(f"DIAG: JS click returned: {clicked}")
+        if not clicked:
+            print(f"DIAG: #pinSubmit not found, trying other buttons...")
+            clicked = page.evaluate("""
+                () => {
+                    const btns = document.querySelectorAll('button');
+                    for (const b of btns) {
+                        if (b.textContent.includes('CHECK') || b.textContent.includes('APPLY')) {
+                            b.click();
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+            """)
+            print(f"DIAG: Fallback JS click returned: {clicked}")
         page.wait_for_timeout(5000)
-        print(f"DIAG: Clicked and waited 5s")
+        print(f"DIAG: Waited 5s after JS click")
     except Exception as e:
-        print(f"DIAG: Click failed: {e}")
+        print(f"DIAG: JS click failed: {e}")
         return None
-
     # Parse result
     print(f"\nDIAG: Parsing result after pincode submission...")
     try:
