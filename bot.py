@@ -11,11 +11,13 @@ PRODUCTS = [
     {
         "name": "Porsche 911 GT3 RS",
         "pid": "25045656",
+        "keyword": "Porsche",
         "url": "https://www.firstcry.com/hot-wheels/hot-wheels-porsche-911-gt3-rs-die-cast-model-cyan/25045656/product-detail"
     },
     {
         "name": "McLaren F1",
         "pid": "25045642",
+        "keyword": "McLaren",
         "url": "https://www.firstcry.com/hot-wheels/hot-wheels-mclaren-f1hw-fan-driven-series-die-cast-mode-royal-blue/25045642/product-detail"
     }
 ]
@@ -78,7 +80,7 @@ def check_product(product):
             print(f"[{product['name']}] pid not in JSON (replaced by another product)")
             return None
         name = entry.get("pn", "")
-        if "Porsche" not in name and "McLaren" not in name:
+        if product["keyword"].lower() not in name.lower():
             print(f"[{product['name']}] Name mismatch: {name}")
             return None
         cs = int(entry.get("CS", 0))
