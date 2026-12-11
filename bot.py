@@ -184,19 +184,14 @@ def diagnose_page(page, product):
 
     # 8. CHECK TITLE AGAIN AFTER PINCODE SUBMISSION
     print(f"\nDIAG: Re-checking title after pincode submission...")
-    try:
-        title_after = page.title()
-        print(f"DIAG: Title after pincode = '{title_after}'")
-        if BLOCK_TITLES.search(title_after):
-            print(f"DIAG: BLOCK DETECTED after pincode - ignoring result")
+       try:
+        visible_name = page.locator("h1").first.inner_text()
+        print(f"DIAG: Visible heading before pincode = '{visible_name}'")
+        if product["keyword"].lower() not in visible_name.lower():
+            print(f"DIAG: PRODUCT ALREADY SWAPPED - '{visible_name}' is not '{product['keyword']}'")
             return None
-        if product["keyword"].lower() not in title_after.lower():
-            print(f"DIAG: PAGE REPLACED AFTER PINCODE - keyword '{product['keyword']}' not in title")
-            print(f"DIAG: Ignoring delivery result because product was swapped")
-            return None
-        print(f"DIAG: Title still matches target product, proceeding to parse result")
     except Exception as e:
-        print(f"DIAG: Could not get title after pincode: {e}")
+        print(f"DIAG: Could not read visible heading: {e}")
         return None
 
     # 9. Parse delivery result
