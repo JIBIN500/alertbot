@@ -1,8 +1,10 @@
 import os
-import re
+import sys
 import json
+import time
+
 import requests
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
 
 try:
     from playwright_stealth import Stealth
@@ -19,103 +21,83 @@ PRODUCTS = [
         "name": "Porsche 911 GT3 RS",
         "pid": "25045656",
         "keyword": "Porsche",
-        "url": "https://www.firstcry.com/hot-wheels/hot-wheels-porsche-911-gt3-rs-die-cast-model-cyan/25045656/product-detail"
+        "url": "https://www.firstcry.com/hot-wheels/hot-wheels-porsche-911-gt3-rs-die-cast-model-cyan/25045656/product-detail",
     },
     {
         "name": "McLaren F1",
         "pid": "25045642",
         "keyword": "McLaren",
-        "url": "https://www.firstcry.com/hot-wheels/hot-wheels-mclaren-f1hw-fan-driven-series-die-cast-mode-royal-blue/25045642/product-detail"
-    }
+        "url": "https://www.firstcry.com/hot-wheels/hot-wheels-mclaren-f1hw-fan-driven-series-die-cast-mode-royal-blue/25045642/product-detail",
+    },
 ]
 
 PINCODE = "680551"
+TITLE_SELECTOR = "span.J14SB_42.cl_21"
+STATE_FILE = "state.json"
+
+SETTLE_SECONDS = 15
+POLL_ROUNDS = 20
+POLL_INTERVAL = 3
+
+
+def diag(msg):
+    print(f"DIAG: {msg}", flush=True)
+
+
+def load_state():
+    try:
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_state(state):
+    with open(STATE_FILE, "w") as f:
+        json.dump(state, f, indent=2)
 
 
 def send_telegram(message):
     if not TELEGRAM_TOKEN or not CHAT_ID:
-        print("DIAG: Missing Telegram credentials")
+        diag("Missing Telegram credentials")
         return
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     try:
         r = requests.post(url, data={"chat_id": CHAT_ID, "text": message}, timeout=10)
-        print(f"DIAG: Telegram response status={r.status_code} body={r.text[:200]}")
+        diag(f"Telegram response status={r.status_code} body={r.text[:200]}")
     except Exception as e:
-        print(f"DIAG: Telegram failed: {e}")
+        diag(f"Telegram failed: {e}")
 
 
 def get_visible_product_name(page):
-    """Extract the visible product title that FirstCry swaps."""
     try:
-        el = page.locator("span.J14SB_42.cl_21").first
+        el = page.locator(TITLE_SELECTOR).first
         if el.is_visible(timeout=2000):
-            text = el.inner_text().strip()
-            return text
+            return el.inner_text().strip()
         return ""
     except Exception as e:
-        print(f"DIAG: Could not read visible product name: {e}")
+        diag(f"Could not read visible product name: {e}")
         return ""
 
 
-def poll_product_name(page, product, label, rounds=6, interval=2):
-    """
-    Poll the visible product name multiple times.
-    Returns the final stable name if all readings match the keyword.
-    Returns None if any reading shows a swapped product or no name.
-    """
-    print(f"\nDIAG: Polling visible product name ({label})...")
-    names = []
-    for i in range(rounds):
+def poll_stable(page, keyword, label):
+    for i in range(1, POLL_ROUNDS + 1):
         name = get_visible_product_name(page)
-        names.append(name)
-        print(f"DIAG: Poll {i+1}/{rounds} ({label}) -> '{name}'")
+        diag(f"[{label}] poll {i}/{POLL_ROUNDS}: name={name!r}")
         if not name:
-            print(f"DIAG: Empty name on poll {i+1}, treating as swapped/unavailable")
-            return None
-        if product["keyword"].lower() not in name.lower():
-            print(f"DIAG: SWAP DETECTED on poll {i+1} ({label}) -> '{name}'")
-            return None
-        if i < rounds - 1:
-            page.wait_for_timeout(interval * 1000)
-    # All polls passed
-    final = names[-1]
-    print(f"DIAG: All {rounds} polls passed for {label}, final name = '{final}'")
-    return final
+            diag(f"[{label}] title missing/not visible -> ABORT")
+            return False
+        if keyword.lower() not in name.lower():
+            diag(f"[{label}] name lacks {keyword!r} (page swapped) -> ABORT")
+            return False
+        if i < POLL_ROUNDS:
+            time.sleep(POLL_INTERVAL)
+    diag(f"[{label}] all {POLL_ROUNDS} polls stable and correct")
+    return True
 
 
-def diagnose_page(page, product):
-    print(f"\n{'='*60}")
-    print(f"DIAG: Starting diagnosis for {product['name']}")
-    print(f"{'='*60}")
-
-    # 1. Check URL
-    try:
-        final_url = page.url
-        print(f"DIAG: Final URL = {final_url}")
-        if final_url != product["url"]:
-            print(f"DIAG: WARNING - URL changed! Original was {product['url']}")
-    except Exception as e:
-        print(f"DIAG: Could not get URL: {e}")
-
-    # 2. Initial wait + poll BEFORE pincode
-    page.wait_for_timeout(6000)
-    stable_name = poll_product_name(page, product, "before pincode")
-    if stable_name is None:
-        return None
-
-    # 3. Body preview
-    try:
-        body = page.inner_text("body")
-        print(f"DIAG: Body length = {len(body)} chars")
-        body_lower = body.lower()
-        for marker in ["access denied", "not available", "out of stock", "sold out", "add to cart", "notify me"]:
-            if marker in body_lower:
-                print(f"DIAG: Body contains marker: '{marker}'")
-    except Exception as e:
-        print(f"DIAG: Could not get body text: {e}")
-
-    # 4. Reveal pincode input
-    print(f"\nDIAG: Trying to reveal pincode input...")
+def do_pincode(page):
+    """Your actual working pincode logic: reveal trigger, force-fill, JS click #pinSubmit."""
     trigger_selectors = [
         'text=Check Delivery Details',
         'text=CHECK DELIVERY DETAILS',
@@ -129,7 +111,7 @@ def diagnose_page(page, product):
         try:
             loc = page.locator(sel).first
             if loc.is_visible(timeout=2000):
-                print(f"DIAG: Clicking trigger '{sel}'")
+                diag(f"clicking trigger {sel!r}")
                 loc.click()
                 page.wait_for_timeout(2000)
                 clicked_trigger = True
@@ -137,10 +119,8 @@ def diagnose_page(page, product):
         except Exception:
             pass
     if not clicked_trigger:
-        print("DIAG: No trigger found, proceeding to search input anyway")
+        diag("no trigger found, proceeding to search input anyway")
 
-    # 5. Find pincode input
-    print(f"\nDIAG: Searching for pincode input...")
     selectors = [
         'input[placeholder*="incode"]',
         'input[placeholder*="PIN"]',
@@ -154,42 +134,32 @@ def diagnose_page(page, product):
             loc = page.locator(sel).first
             count = page.locator(sel).count()
             visible = loc.is_visible() if count > 0 else False
-            print(f"DIAG: Selector '{sel}' -> count={count}, visible={visible}")
+            diag(f"selector {sel!r} -> count={count}, visible={visible}")
             if found_input is None and count > 0:
                 found_input = loc
         except Exception as e:
-            print(f"DIAG: Selector '{sel}' error: {e}")
+            diag(f"selector {sel!r} error: {e}")
 
     if found_input is None:
-        print(f"DIAG: NO PINCODE INPUT FOUND AT ALL")
-        return None
+        diag("pincode input NOT found")
+        return False
 
-    # 6. Fill pincode
-    print(f"\nDIAG: Filling pincode '{PINCODE}' (force=True)...")
     try:
         found_input.fill(PINCODE, force=True)
-        print(f"DIAG: Fill succeeded")
+        diag(f"pincode {PINCODE} filled (force=True)")
     except Exception as e:
-        print(f"DIAG: Fill failed: {e}")
-        return None
+        diag(f"pincode fill failed: {e}")
+        return False
 
-    # 7. Click submit via JavaScript
-    print(f"\nDIAG: Clicking submit button via JavaScript...")
     try:
-        js_clicked = page.evaluate("""
-            () => {
-                const btn = document.querySelector('#pinSubmit');
-                if (btn) {
-                    btn.click();
-                    return true;
-                }
-                return false;
-            }
-        """)
-        print(f"DIAG: JS click returned: {js_clicked}")
+        js_clicked = page.evaluate(
+            "() => { const b = document.querySelector('#pinSubmit'); if (!b) return false; b.click(); return true; }"
+        )
+        diag(f"#pinSubmit JS click -> {js_clicked}")
         if not js_clicked:
-            print(f"DIAG: #pinSubmit not found, trying other buttons...")
-            js_clicked = page.evaluate("""
+            diag("#pinSubmit not found, trying fallback buttons...")
+            js_clicked = page.evaluate(
+                """
                 () => {
                     const btns = document.querySelectorAll('button');
                     for (const b of btns) {
@@ -200,82 +170,117 @@ def diagnose_page(page, product):
                     }
                     return false;
                 }
-            """)
-            print(f"DIAG: Fallback JS click returned: {js_clicked}")
-        page.wait_for_timeout(6000)
-        print(f"DIAG: Waited 6s after JS click")
+                """
+            )
+            diag(f"fallback JS click -> {js_clicked}")
     except Exception as e:
-        print(f"DIAG: JS click failed: {e}")
-        return None
+        diag(f"JS click failed: {e}")
+        return False
 
-    # 8. Poll AGAIN after pincode
-    stable_name_after = poll_product_name(page, product, "after pincode")
-    if stable_name_after is None:
-        return None
+    page.wait_for_timeout(6000)
+    diag("waited 6s after JS click")
+    return True
 
-    # 9. Parse delivery result
-    print(f"\nDIAG: Parsing delivery result...")
+
+def check_product(browser, product):
+    """True = stable & in stock, False = stable but 'not deliverable', None = unreliable (no alert)."""
+    keyword, url = product["keyword"], product["url"]
+    diag(f"===== Checking {product['name']} (pid {product['pid']}) =====")
+
+    context = browser.new_context(
+        viewport={"width": 1366, "height": 900},
+        locale="en-IN",
+        timezone_id="Asia/Kolkata",
+    )
+    page = context.new_page()
+    _apply_stealth(page)
+
     try:
-        result_text = page.inner_text("body").lower()
-        print(f"DIAG: Result body length = {len(result_text)} chars")
-        print(f"DIAG: Result body preview (first 1200 chars):\n{result_text[:1200]}")
-
-        if any(m in result_text for m in ["not available", "out of stock", "not deliverable", "sold out", "currently unavailable"]):
-            print(f"DIAG: RESULT = NOT DELIVERABLE")
-            return None
-        else:
-            print(f"DIAG: RESULT = DELIVERABLE")
-            return f"{product['name']}: OK (deliverable to {PINCODE}, stable product name)"
-    except Exception as e:
-        print(f"DIAG: Result parsing failed: {e}")
-        return None
-
-
-def check_product(product):
-    with sync_playwright() as p:
-        print(f"\nDIAG: Launching browser for {product['name']}...")
-        browser = p.chromium.launch(
-            headless=False,
-            channel="chrome",
-            args=["--disable-blink-features=AutomationControlled"]
-        )
-        page = browser.new_page()
         try:
-            _apply_stealth(page)
-            print(f"DIAG: Navigating to {product['url']}...")
-            page.goto(product["url"], wait_until="domcontentloaded", timeout=30000)
-            print(f"DIAG: Navigation completed, waiting for JS...")
-            page.wait_for_timeout(4000)
-
-            result = diagnose_page(page, product)
-            browser.close()
-            return result
-
+            page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            diag("page loaded")
         except Exception as e:
-            print(f"DIAG: FATAL ERROR for {product['name']}: {e}")
-            import traceback
-            traceback.print_exc()
-            browser.close()
+            diag(f"page failed to load: {e}")
             return None
+
+        diag(f"settling {SETTLE_SECONDS}s")
+        time.sleep(SETTLE_SECONDS)
+
+        try:
+            page.wait_for_selector(TITLE_SELECTOR, timeout=20000)
+        except PWTimeout:
+            diag("title element not found -> None")
+            return None
+
+        if not poll_stable(page, keyword, "pre-pincode"):
+            return None
+
+        if not do_pincode(page):
+            diag("pincode step failed -> None")
+            return None
+
+        if not poll_stable(page, keyword, "post-pincode"):
+            return None
+
+        try:
+            body = page.inner_text("body", timeout=10000).lower()
+        except Exception as e:
+            diag(f"could not read body: {e}")
+            return None
+
+        if "not deliverable" in body:
+            diag("'not deliverable' found -> not deliverable")
+            return False
+
+        diag("stable in both phases, no 'not deliverable' -> IN STOCK")
+        return True
+    except Exception as e:
+        diag(f"unexpected error: {e}")
+        return None
+    finally:
+        try:
+            context.close()
+        except Exception:
+            pass
 
 
 def main():
-    print("DIAG: Bot starting")
-    results = []
-    for product in PRODUCTS:
-        result = check_product(product)
-        if result is not None:
-            results.append(result)
-        else:
-            print(f"DIAG: {product['name']} returned None, skipping")
+    state = load_state()
+    diag(f"loaded state: {state}")
 
-    if results:
-        message = "FirstCry Stock Check:\n" + "\n".join(results)
-        send_telegram(message)
-        print("DIAG: Sent:", message)
-    else:
-        print("DIAG: No results to send")
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            channel="chrome",
+            headless=False,
+            args=["--no-sandbox", "--disable-blink-features=AutomationControlled"],
+        )
+        try:
+            for product in PRODUCTS:
+                pid = product["pid"]
+                result = check_product(browser, product)
+                diag(f"RESULT {product['name']}: {result}")
+
+                if result is None:
+                    diag("unreliable -> state unchanged, no alert")
+                elif result is True:
+                    if state.get(pid) == "in_stock":
+                        diag("already alerted for this stock period -> no alert")
+                    else:
+                        send_telegram(
+                            f"IN STOCK: {product['name']}\n"
+                            f"(title stayed correct for 2 x 60s)\n{product['url']}"
+                        )
+                        state[pid] = "in_stock"
+                else:
+                    state[pid] = "out_of_stock"
+                    diag("not deliverable -> state set to out_of_stock")
+        finally:
+            browser.close()
+
+    save_state(state)
+    diag(f"saved state: {state}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
