@@ -31,12 +31,6 @@ PRODUCTS = [
 
 PINCODE = "680551"
 
-BLOCK_TITLES = re.compile(
-    r"access denied|page unavailable|just a moment|attention required|"
-    r"challenge|blocked|verify you are human",
-    re.IGNORECASE
-)
-
 
 def send_telegram(message):
     if not TELEGRAM_TOKEN or not CHAT_ID:
@@ -63,6 +57,32 @@ def get_visible_product_name(page):
         return ""
 
 
+def poll_product_name(page, product, label, rounds=6, interval=2):
+    """
+    Poll the visible product name multiple times.
+    Returns the final stable name if all readings match the keyword.
+    Returns None if any reading shows a swapped product or no name.
+    """
+    print(f"\nDIAG: Polling visible product name ({label})...")
+    names = []
+    for i in range(rounds):
+        name = get_visible_product_name(page)
+        names.append(name)
+        print(f"DIAG: Poll {i+1}/{rounds} ({label}) -> '{name}'")
+        if not name:
+            print(f"DIAG: Empty name on poll {i+1}, treating as swapped/unavailable")
+            return None
+        if product["keyword"].lower() not in name.lower():
+            print(f"DIAG: SWAP DETECTED on poll {i+1} ({label}) -> '{name}'")
+            return None
+        if i < rounds - 1:
+            page.wait_for_timeout(interval * 1000)
+    # All polls passed
+    final = names[-1]
+    print(f"DIAG: All {rounds} polls passed for {label}, final name = '{final}'")
+    return final
+
+
 def diagnose_page(page, product):
     print(f"\n{'='*60}")
     print(f"DIAG: Starting diagnosis for {product['name']}")
@@ -77,20 +97,10 @@ def diagnose_page(page, product):
     except Exception as e:
         print(f"DIAG: Could not get URL: {e}")
 
-    # 2. Wait for JS swap to settle, then read visible product name BEFORE pincode
+    # 2. Initial wait + poll BEFORE pincode
     page.wait_for_timeout(6000)
-    visible_before = ""
-    for _ in range(5):
-        visible_before = get_visible_product_name(page)
-        if visible_before:
-            break
-        page.wait_for_timeout(2000)
-    print(f"DIAG: Visible product name before pincode = '{visible_before}'")
-    if not visible_before:
-        print(f"DIAG: NO VISIBLE PRODUCT NAME FOUND - cannot verify product")
-        return None
-    if product["keyword"].lower() not in visible_before.lower():
-        print(f"DIAG: PRODUCT ALREADY SWAPPED - visible name says '{visible_before}'")
+    stable_name = poll_product_name(page, product, "before pincode")
+    if stable_name is None:
         return None
 
     # 3. Body preview
@@ -198,23 +208,10 @@ def diagnose_page(page, product):
         print(f"DIAG: JS click failed: {e}")
         return None
 
-    # 8. RE-CHECK VISIBLE PRODUCT NAME AFTER PINCODE
-    print(f"\nDIAG: Re-checking visible product name after pincode submission...")
-    visible_after = ""
-    for _ in range(5):
-        visible_after = get_visible_product_name(page)
-        if visible_after:
-            break
-        page.wait_for_timeout(2000)
-    print(f"DIAG: Visible product name after pincode = '{visible_after}'")
-    if not visible_after:
-        print(f"DIAG: NO VISIBLE PRODUCT NAME AFTER PINCODE - ignoring result")
+    # 8. Poll AGAIN after pincode
+    stable_name_after = poll_product_name(page, product, "after pincode")
+    if stable_name_after is None:
         return None
-    if product["keyword"].lower() not in visible_after.lower():
-        print(f"DIAG: PRODUCT SWAPPED AFTER PINCODE - visible name says '{visible_after}'")
-        print(f"DIAG: Ignoring delivery result because product was swapped")
-        return None
-    print(f"DIAG: Visible name still matches target product, proceeding to parse result")
 
     # 9. Parse delivery result
     print(f"\nDIAG: Parsing delivery result...")
@@ -228,7 +225,7 @@ def diagnose_page(page, product):
             return None
         else:
             print(f"DIAG: RESULT = DELIVERABLE")
-            return f"{product['name']}: OK (deliverable to {PINCODE}, visible name confirms product)"
+            return f"{product['name']}: OK (deliverable to {PINCODE}, stable product name)"
     except Exception as e:
         print(f"DIAG: Result parsing failed: {e}")
         return None
