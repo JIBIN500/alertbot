@@ -38,11 +38,43 @@ def check_product(product):
             print(f"[{product['name']}] HTTP {resp.status_code}")
             return None
         html = resp.text
-        m = re.search(r"CurrentProductDetailJSON=(\{.*?\});", html, re.DOTALL)
-        if not m:
-            print(f"[{product['name']}] JSON not found")
+        # Find the starting position of CurrentProductDetailJSON=
+        marker = "CurrentProductDetailJSON="
+        idx = html.find(marker)
+        if idx == -1:
+            print(f"[{product['name']}] JSON marker not found")
             return None
-        data = json.loads(m.group(1))
+        start = idx + len(marker)
+        # Extract balanced JSON starting from start
+        depth = 0
+        in_string = False
+        escape = False
+        end = None
+        for i in range(start, len(html)):
+            ch = html[i]
+            if escape:
+                escape = False
+                continue
+            if ch == '\\':
+                escape = True
+                continue
+            if ch == '"':
+                in_string = not in_string
+                continue
+            if in_string:
+                continue
+            if ch == '{':
+                depth += 1
+            elif ch == '}':
+                depth -= 1
+                if depth == 0:
+                    end = i + 1
+                    break
+        if end is None:
+            print(f"[{product['name']}] JSON end not found")
+            return None
+        json_str = html[start:end]
+        data = json.loads(json_str)
         entry = data.get(product["pid"])
         if not entry:
             print(f"[{product['name']}] pid not in JSON")
