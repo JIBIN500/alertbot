@@ -89,12 +89,16 @@ async def wait_for_settled(page):
             diag(f"settled in {elapsed:.0f}ms")
             return True
         await page.wait_for_timeout(500)
+    try:
+        body = await page.inner_text("body")
+        diag(f"did not settle; body[:800]={body[:800]!r}")
+    except Exception as e:
+        diag(f"did not settle; could not read body: {e}")
     diag(f"did not settle within {SETTLE_TIMEOUT_MS}ms -> UNKNOWN")
     return False
 
 
 async def read_identity(page, product):
-    """Change 4: require span AND a second source (h1 or image alt)."""
     span_name = ""
     try:
         span_name = await page.inner_text("span.J14SB_42.cl_21")
@@ -109,9 +113,12 @@ async def read_identity(page, product):
 
     alt_name = ""
     try:
-        img = page.locator("img").filter(has_text=product["keyword"]).first
-        if await img.count() > 0:
-            alt_name = await img.get_attribute("alt") or ""
+        imgs = await page.locator("img").all()
+        for img in imgs:
+            alt = await img.get_attribute("alt") or ""
+            if product["keyword"].lower() in alt.lower():
+                alt_name = alt
+                break
     except Exception:
         pass
 
@@ -125,8 +132,6 @@ async def read_identity(page, product):
 
 
 async def read_button_scoped(page, product):
-    """Change 3: scope ADD TO CART / NOTIFY ME to the main buy box only."""
-    # Scope to the buy box container near the price / product title
     try:
         buy_box = page.locator("div").filter(has_text=re.compile(r"ADD TO CART|NOTIFY ME", re.I)).first
     except Exception:
@@ -148,154 +153,7 @@ async def read_button_scoped(page, product):
     return None
 
 
-async def check_product(browser, product):
-    pid = product["pid"]
-    context = await browser.new_context(
-        viewport={"width": 1366, "height": 900},
-        locale="en-IN",
-        timezone_id="Asia/Kolkata",
-    )
-    page = await context.new_page()
-
-    captured = {
-        "servicable": None,
-        "servicable_pid": None,
-        "button": None,
-        "deliverable_from_ui": None,
-        "delivery_checked": False,
-    }
-
-    async def on_response(response):
-        url = response.url
-        # Change 1: match checkdeliveryinfo first
-        is_delivery = "checkdeliveryinfo" in url.lower()
-        if not is_delivery and not any(k in url.lower() for k in ("product", "deliver", "servic")):
-            return
-        debug_log(f"resp {url} status={response.status} is_delivery={is_delivery}")
-        try:
-            body = await response.text()
-        except Exception:
-            return
-        debug_log(f"body[:500]={body[:500]}")
-        try:
-            data = json.loads(body)
-        except Exception:
-            return
-        sv = _find_key(data, "IsServicable")
-        if sv is not None:
-            captured["servicable"] = sv
-            m = re.search(r'"(?:ProductId|PId|pid)"\s*:\s*"?(\d+)"?', body)
-            if m:
-                captured["servicable_pid"] = m.group(1)
-            debug_log(f"servicable={sv} pid={captured['servicable_pid']}")
-
-    page.on("response", on_response)
-
-    try:
-        await page.goto(product["url"], wait_until="domcontentloaded", timeout=30000)
-        settled = await wait_for_settled(page)
-        if not settled:
-            return UNKNOWN
-
-        # Change 4: identity after settled gate
-        if not await read_identity(page, product):
-            diag("identity mismatch -> UNAVAILABLE")
-            return UNAVAILABLE
-
-        # Change 2: UI pincode entry as primary, no guessed cookies
-        if not await do_pincode_ui(page):
-            diag("pincode UI step failed -> UNKNOWN")
-            return UNKNOWN
-
-        # DEBUG: log cookies right after pincode submit
-        if DEBUG:
-            cookies = await context.cookies()
-            debug_log(f"cookies after pincode: {cookies}")
-
-        # Wait for signals
-        start = time.time()
-        while (time.time() - start) * 1000 < SETTLE_TIMEOUT_MS:
-            if captured["button"] is None:
-                captured["button"] = await read_button_scoped(page, product)
-            if captured["servicable"] is not None and captured["button"] is not None:
-                break
-            await page.wait_for_timeout(500)
-
-        # Change 1: if checkdeliveryinfo never fired, say so and fall back
-        if captured["servicable"] is None:
-            diag("checkdeliveryinfo never fired; falling back to UI delivery text")
-            ui_text = await read_ui_delivery(page)
-            if ui_text is not None:
-                captured["deliverable_from_ui"] = ui_text
-                diag(f"UI delivery fallback: {ui_text}")
-            else:
-                diag("UI delivery unreadable -> UNKNOWN")
-                return UNKNOWN
-
-        # PID mismatch
-        if captured["servicable_pid"] and captured["servicable_pid"] != pid:
-            diag(f"servicable pid {captured['servicable_pid']} != {pid} -> UNAVAILABLE")
-            return UNAVAILABLE
-
-        # Decision
-        sv = captured["servicable"]
-        btn = captured["button"]
-        ui_ok = captured["deliverable_from_ui"]
-
-        debug_log(f"signals: servicable={sv} button={btn} ui_ok={ui_ok}")
-
-        if btn is None:
-            diag("button unreadable -> UNKNOWN")
-            return UNKNOWN
-
-        if btn != "ADD TO CART":
-            diag(f"button={btn} -> UNAVAILABLE")
-            return UNAVAILABLE
-
-        deliverable = (sv is not None and sv > 0) or ui_ok is True
-        if not deliverable:
-            diag(f"not deliverable (sv={sv}, ui={ui_ok}) -> UNAVAILABLE")
-            return UNAVAILABLE
-
-        # Change 5: 20s re-check identity, button AND deliverability
-        diag("first pass OK, waiting 20s for double check")
-        await page.wait_for_timeout(DOUBLE_CHECK_WAIT_MS)
-
-        if not await read_identity(page, product):
-            diag("double check: identity mismatch -> UNAVAILABLE")
-            return UNAVAILABLE
-
-        btn2 = await read_button_scoped(page, product)
-        if btn2 != "ADD TO CART":
-            diag(f"double check: button={btn2} -> UNAVAILABLE")
-            return UNAVAILABLE
-
-        # Re-check deliverability: if servicable captured, re-verify; else re-read UI
-        if captured["servicable"] is not None:
-            if captured["servicable"] <= 0:
-                diag("double check: servicable <= 0 -> UNAVAILABLE")
-                return UNAVAILABLE
-        else:
-            ui2 = await read_ui_delivery(page)
-            if ui2 is not True:
-                diag(f"double check: UI delivery={ui2} -> UNAVAILABLE")
-                return UNAVAILABLE
-
-        diag("double check passed -> AVAILABLE")
-        return AVAILABLE
-
-    except PWTimeout:
-        diag("timeout -> UNKNOWN")
-        return UNKNOWN
-    except Exception as e:
-        diag(f"error {e} -> UNKNOWN")
-        return UNKNOWN
-    finally:
-        await context.close()
-
-
 async def do_pincode_ui(page):
-    """Change 2: UI pincode entry as primary."""
     trigger_selectors = [
         'text=Check Delivery Details',
         'text=CHECK DELIVERY DETAILS',
@@ -343,7 +201,6 @@ async def do_pincode_ui(page):
         diag(f"pincode fill failed: {e}")
         return False
 
-    # JS click fallback if hidden
     try:
         clicked = await page.evaluate(
             "() => { const b = document.querySelector('#pinSubmit'); if (!b) return false; b.click(); return true; }"
@@ -354,101 +211,4 @@ async def do_pincode_ui(page):
                 """
                 () => {
                     const btns = document.querySelectorAll('button');
-                    for (const b of btns) {
-                        if (b.textContent.includes('CHECK') || b.textContent.includes('APPLY')) {
-                            b.click();
-                            return true;
-                        }
-                    }
-                    return false;
-                }
-                """
-            )
-            diag(f"fallback JS click -> {clicked}")
-    except Exception as e:
-        diag(f"JS click failed: {e}")
-        return False
-
-    await page.wait_for_timeout(5000)
-    return True
-
-
-async def read_ui_delivery(page):
-    """Fallback: read visible delivery text. Returns True (ok), False (not ok), None (unreadable)."""
-    try:
-        body = (await page.inner_text("body")).lower()
-    except Exception:
-        return None
-    if "not deliverable" in body or "not available for delivery" in body:
-        return False
-    if "delivery by" in body or "deliverable" in body or "get it by" in body:
-        return True
-    return None
-
-
-def _find_key(obj, key):
-    if isinstance(obj, dict):
-        if key in obj:
-            return obj[key]
-        for v in obj.values():
-            r = _find_key(v, key)
-            if r is not None:
-                return r
-    elif isinstance(obj, list):
-        for v in obj:
-            r = _find_key(v, key)
-            if r is not None:
-                return r
-    return None
-
-
-async def main_async():
-    state = load_state()
-    diag(f"loaded state: {state}")
-
-    results = {}
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(
-            channel="chrome",
-            headless=False,
-            args=["--no-sandbox", "--disable-blink-features=AutomationControlled"],
-        )
-        try:
-            tasks = [check_product(browser, prod) for prod in PRODUCTS]
-            results_list = await asyncio.gather(*tasks, return_exceptions=True)
-            for prod, res in zip(PRODUCTS, results_list):
-                if isinstance(res, Exception):
-                    diag(f"{prod['name']}: exception {res} -> UNKNOWN")
-                    res = UNKNOWN
-                results[prod["pid"]] = res
-        finally:
-            await browser.close()
-
-    for prod in PRODUCTS:
-        pid = prod["pid"]
-        res = results.get(pid, UNKNOWN)
-        prev = state.get(pid)
-        if res == UNKNOWN:
-            diag(f"{prod['name']}: UNKNOWN -> state unchanged")
-            continue
-        if res == AVAILABLE:
-            if prev == "available":
-                diag(f"{prod['name']}: already available -> no alert")
-            else:
-                ok = send_telegram(f"IN STOCK: {prod['name']}\n{prod['url']}")
-                if ok:
-                    state[pid] = "available"
-                    diag(f"{prod['name']}: alerted")
-                else:
-                    diag(f"{prod['name']}: telegram failed, state unchanged")
-        else:
-            state[pid] = "unavailable"
-            diag(f"{prod['name']}: state=unavailable")
-
-    save_state(state)
-    diag(f"saved state: {state}")
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(asyncio.run(main_async()))
+                    for (const b
