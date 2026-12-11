@@ -64,17 +64,15 @@ def diagnose_page(page, product):
     except Exception as e:
         print(f"DIAG: Could not get URL: {e}")
 
-    # 2. Check title BEFORE pincode
+    # 2. Check VISIBLE HEADING BEFORE pincode (not <title>)
     try:
-        title_before = page.title()
-        print(f"DIAG: Title before pincode = '{title_before}'")
-        if BLOCK_TITLES.search(title_before):
-            print(f"DIAG: BLOCK DETECTED - title matches Akamai block pattern")
-        if product["keyword"].lower() not in title_before.lower():
-            print(f"DIAG: PRODUCT ALREADY REPLACED - keyword '{product['keyword']}' not in title")
+        visible_name = page.locator("h1").first.inner_text()
+        print(f"DIAG: Visible heading before pincode = '{visible_name}'")
+        if product["keyword"].lower() not in visible_name.lower():
+            print(f"DIAG: PRODUCT ALREADY SWAPPED - '{visible_name}' is not '{product['keyword']}'")
             return None
     except Exception as e:
-        print(f"DIAG: Could not get title: {e}")
+        print(f"DIAG: Could not read visible heading: {e}")
         return None
 
     # 3. Body preview
@@ -182,16 +180,18 @@ def diagnose_page(page, product):
         print(f"DIAG: JS click failed: {e}")
         return None
 
-    # 8. CHECK TITLE AGAIN AFTER PINCODE SUBMISSION
-    print(f"\nDIAG: Re-checking title after pincode submission...")
-       try:
-        visible_name = page.locator("h1").first.inner_text()
-        print(f"DIAG: Visible heading before pincode = '{visible_name}'")
-        if product["keyword"].lower() not in visible_name.lower():
-            print(f"DIAG: PRODUCT ALREADY SWAPPED - '{visible_name}' is not '{product['keyword']}'")
+    # 8. CHECK VISIBLE HEADING AGAIN AFTER PINCODE SUBMISSION
+    print(f"\nDIAG: Re-checking visible heading after pincode submission...")
+    try:
+        visible_name_after = page.locator("h1").first.inner_text()
+        print(f"DIAG: Visible heading after pincode = '{visible_name_after}'")
+        if product["keyword"].lower() not in visible_name_after.lower():
+            print(f"DIAG: VISIBLE PRODUCT SWAPPED AFTER PINCODE - '{visible_name_after}' is not '{product['keyword']}'")
+            print(f"DIAG: Ignoring delivery result because product was swapped")
             return None
+        print(f"DIAG: Heading still matches target product, proceeding to parse result")
     except Exception as e:
-        print(f"DIAG: Could not read visible heading: {e}")
+        print(f"DIAG: Could not read visible heading after pincode: {e}")
         return None
 
     # 9. Parse delivery result
