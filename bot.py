@@ -3,6 +3,7 @@ import re
 import json
 import requests
 from playwright.sync_api import sync_playwright
+from playwright_stealth import stealth_sync
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 CHAT_ID = os.environ.get("CHAT_ID")
@@ -22,8 +23,7 @@ PRODUCTS = [
     }
 ]
 
-# Your delivery pincode
-PINCODE = "600001"  # Change to your actual pincode
+PINCODE = "680551"
 
 def send_telegram(message):
     if not TELEGRAM_TOKEN or not CHAT_ID:
@@ -40,10 +40,13 @@ def check_product(product):
         browser = p.chromium.launch(headless=True)
         page = browser.new_page()
         try:
-            page.goto(product["url"], wait_until="domcontentloaded", timeout=30000)
+            # Enable stealth mode
+            stealth_sync(page)
             
-            # --- 方案 B：检查页面标题是否被替换 ---
-            page.wait_for_timeout(3000)  # Wait for JS to finish executing
+            page.goto(product["url"], wait_until="domcontentloaded", timeout=30000)
+            page.wait_for_timeout(4000)  # Wait for JS to finish executing
+            
+            # --- Plan B: Check if the product has been swapped ---
             title = page.title()
             print(f"[{product['name']}] Title: {title}")
             
@@ -52,22 +55,28 @@ def check_product(product):
                 browser.close()
                 return None
             
-            # --- 方案 C：尝试检查 pincode 配送 ---
+            # --- Plan C: Check delivery for pincode 680551 ---
             delivery_ok = False
             try:
-                # 尝试找到 pincode 输入框（FirstCry 的"Check Delivery Details"）
-                # 选择器可能随页面变化，需要根据实际情况调整
-                pin_input = page.locator('input[placeholder*="Pincode"], input[placeholder*="pincode"], input[name*="pincode"]').first
+                # Try locating the pincode input field (FirstCry's "Check Delivery Details")
+                pin_input = page.locator(
+                    'input[placeholder*="incode"], input[placeholder*="PIN"], input[name*="pincode"], input[id*="pincode"]'
+                ).first
+                
                 if pin_input.is_visible(timeout=5000):
                     pin_input.fill(PINCODE)
-                    # 找提交按钮
-                    submit_btn = page.locator('button:has-text("CHECK"), button:has-text("Apply"), span:has-text("APPLY")').first
+                    
+                    # Look for the submit/APPLY button
+                    submit_btn = page.locator(
+                        'button:has-text("CHECK"), button:has-text("Apply"), span:has-text("APPLY"), div:has-text("APPLY")'
+                    ).first
+                    
                     if submit_btn.is_visible(timeout=3000):
                         submit_btn.click()
-                        page.wait_for_timeout(3000)
-                        # 检查结果文本
-                        body_text = page.inner_text("body")
-                        if "not available" in body_text.lower() or "out of stock" in body_text.lower():
+                        page.wait_for_timeout(4000)
+                        
+                        body_text = page.inner_text("body").lower()
+                        if "not available" in body_text or "out of stock" in body_text or "not deliverable" in body_text:
                             print(f"[{product['name']}] Not deliverable to {PINCODE}")
                         else:
                             delivery_ok = True
